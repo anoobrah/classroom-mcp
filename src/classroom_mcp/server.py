@@ -1,0 +1,158 @@
+"""MCP server: read-only Classroom tools behind Google sign-in."""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from typing import Any
+
+import httpx
+from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+
+from .classroom import Classroom, ClassroomError
+from .config import MCP_SCOPE, Settings, load_settings
+from .provider import GOOGLE_TOKEN_URL, ClassroomProvider
+
+log = logging.getLogger("classroom_mcp")
+
+INSTRUCTIONS = """Read-only Google Classroom helper for a teacher.
+- Use find_course to turn a name like "9702" into a course id.
+- get_missing_work lists students who have not turned in work whose deadline has passed.
+- All tools only read. Nothing here sends email or changes grades."""
+
+_creds_cache: dict[str, Credentials] = {}
+
+
+class ClassroomToolError(ToolError):
+    """Shown to Claude as plain text instead of a generic failure."""
+
+
+def _service_for_request(settings: Settings):
+    tok = get_access_token()
+    if tok is None or not tok.claims or "grt" not in tok.claims:
+        raise ClassroomToolError("Not signed in. Reconnect the Classroom connector in Claude.")
+    grt = tok.claims["grt"]
+    creds = _creds_cache.get(grt)
+    if creds is None:
+        creds = Credentials(
+            token=None, refresh_token=grt, token_uri=GOOGLE_TOKEN_URL,
+            client_id=settings.google_client_id, client_secret=settings.google_client_secret,
+        )
+        _creds_cache[grt] = creds
+    if not creds.valid:
+        try:
+            creds.refresh(GoogleRequest())
+        except Exception as e:  # noqa: BLE001 - surfaced as a readable message
+            _creds_cache.pop(grt, None)
+            raise ClassroomToolError("Google refused the saved sign-in. Reconnect the Classroom connector.") from e
+    return build("classroom", "v1", credentials=creds, cache_discovery=False, static_discovery=True)
+
+
+def register_tools(mcp: MCPServer, settings: Settings, service_factory=None) -> None:
+    factory = service_factory or (lambda: _service_for_request(settings))
+
+    def room() -> Classroom:
+        return Classroom(factory(), settings.timezone)
+
+    def guard(fn):
+        try:
+            return fn()
+        except ClassroomError as e:
+            raise ClassroomToolError(str(e)) from e
+
+    @mcp.tool()
+    def list_courses() -> dict[str, Any]:
+        """List the teacher's active Classroom courses (id, name, section)."""
+        cs = guard(lambda: room().courses())
+        return {"courses": [{"id": c["id"], "name": c.get("name"), "section": c.get("section"),
+                             "link": c.get("alternateLink")} for c in cs]}
+
+    @mcp.tool()
+    def find_course(query: str) -> dict[str, Any]:
+        """Find active courses whose name, section or id contains the text, e.g. "9702"."""
+        cs = guard(lambda: room().find_courses(query))
+        return {"matches": [{"id": c["id"], "name": c.get("name"), "section": c.get("section")} for c in cs]}
+
+    @mcp.tool()
+    def list_assignments(course_id: str, which: str = "upcoming", days: int = 14) -> dict[str, Any]:
+        """Assignments in a course. which = "upcoming" (due within `days`), "past_due" or "all"."""
+        if which not in ("upcoming", "past_due", "all"):
+            raise ClassroomToolError('which must be "upcoming", "past_due" or "all"')
+        return {"assignments": guard(lambda: room().assignments(course_id, which, days))}
+
+    @mcp.tool()
+    def get_missing_work(course_id: str | None = None, grace_hours: int = 24, lookback_days: int = 14) -> dict[str, Any]:
+        """Students who have not turned in work whose deadline passed more than `grace_hours` ago
+        (and not longer than `lookback_days` ago). Leave course_id empty to check every active course."""
+        def run():
+            r = room()
+            ids = [course_id] if course_id else [c["id"] for c in r.courses()]
+            names = {c["id"]: c.get("name") for c in r.courses()} if not course_id else {}
+            out = []
+            for cid in ids:
+                rep = r.missing_work(cid, grace_hours, lookback_days)
+                rep["course_name"] = names.get(cid)
+                out.append(rep)
+            return {"courses": out}
+        return guard(run)
+
+    @mcp.tool()
+    def get_submissions(course_id: str, course_work_id: str) -> dict[str, Any]:
+        """Every student's submission for one assignment: state, late flag, grade and attached files."""
+        return {"submissions": guard(lambda: room().submission_details(course_id, course_work_id))}
+
+
+def build_server(settings: Settings, service_factory=None) -> tuple[MCPServer, ClassroomProvider]:
+    provider = ClassroomProvider(settings, httpx.AsyncClient(timeout=20))
+    mcp = MCPServer(
+        "Classroom",
+        instructions=INSTRUCTIONS,
+        auth_server_provider=provider,
+        auth=AuthSettings(
+            issuer_url=settings.public_base_url,
+            resource_server_url=settings.mcp_url,
+            validate_token_resource=False,
+            required_scopes=[MCP_SCOPE],
+            client_registration_options=ClientRegistrationOptions(
+                enabled=True, valid_scopes=[MCP_SCOPE], default_scopes=[MCP_SCOPE]),
+        ),
+    )
+    mcp.custom_route("/oauth/google/callback", methods=["GET"])(provider.google_callback)
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(request):  # noqa: ARG001
+        from starlette.responses import PlainTextResponse
+        return PlainTextResponse("ok")
+
+    register_tools(mcp, settings, service_factory)
+    return mcp, provider
+
+
+def make_app(mcp: MCPServer):
+    """The one place the web app is built, shared by production and the tests."""
+    return mcp.streamable_http_app(
+        stateless_http=True, json_response=True,
+        # Public server: every request must carry a valid bearer token, so the localhost-only host check is off.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    argparse.ArgumentParser(description="Classroom MCP server").parse_args(argv)
+    settings = load_settings()
+    logging.basicConfig(level="INFO", stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    mcp, _ = build_server(settings)
+    log.info("Serving MCP at %s", settings.mcp_url)
+    import uvicorn
+    uvicorn.run(make_app(mcp), host=settings.host, port=settings.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
