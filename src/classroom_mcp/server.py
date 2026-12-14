@@ -27,6 +27,23 @@ INSTRUCTIONS = """Read-only Google Classroom helper for a teacher.
 - get_missing_work lists students who have not turned in work whose deadline has passed.
 - All tools only read. Nothing here sends email or changes grades."""
 
+HOME_HTML = (
+    "<!doctype html><title>Classroom MCP</title><h1>Classroom MCP</h1>"
+    "<p>A private, read-only connector that lets one teacher's Claude assistant read their own "
+    "Google Classroom courses, deadlines and submissions. It is not a public service.</p>"
+    "<p><a href='/privacy'>Privacy policy</a></p>"
+)
+PRIVACY_HTML = (
+    "<!doctype html><title>Classroom MCP privacy policy</title><h1>Privacy policy</h1>"
+    "<p>Classroom MCP is a private tool used by a single teacher. Only accounts on its allow-list can sign in.</p>"
+    "<p>After sign-in it reads, with read-only access, the signed-in teacher's own Google Classroom courses, "
+    "rosters, assignments and student submissions, only when the teacher's Claude assistant asks for them.</p>"
+    "<p>It does not keep this data: nothing is written to a database or disk, and nothing is sold, shared or used "
+    "for advertising. Sign-in tokens are encrypted and held only inside the tokens given to the teacher's own Claude. "
+    "Google user data is used only to answer the teacher's requests.</p>"
+    "<p>To revoke access, remove the app at myaccount.google.com/permissions.</p>"
+)
+
 _creds_cache: dict[str, Credentials] = {}
 
 
@@ -130,6 +147,16 @@ def build_server(settings: Settings, service_factory=None) -> tuple[MCPServer, C
     async def healthz(request):  # noqa: ARG001
         from starlette.responses import PlainTextResponse
         return PlainTextResponse("ok")
+
+    @mcp.custom_route("/", methods=["GET"])
+    async def home(request):  # noqa: ARG001
+        from starlette.responses import HTMLResponse
+        return HTMLResponse(HOME_HTML)
+
+    @mcp.custom_route("/privacy", methods=["GET"])
+    async def privacy(request):  # noqa: ARG001
+        from starlette.responses import HTMLResponse
+        return HTMLResponse(PRIVACY_HTML)
 
     register_tools(mcp, settings, service_factory)
     return mcp, provider
