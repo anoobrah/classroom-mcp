@@ -19,5 +19,8 @@ services:
         sync: false
       - key: ALLOWED_EMAILS
         sync: false
+      # Leave unset (or anything but "true") = dry run. Set to "true" in the Render dashboard to go live.
+      - key: CLASSROOM_WRITES_LIVE
+        sync: false
       - key: TIMEZONE
         value: Asia/Dhaka

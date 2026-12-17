@@ -4,14 +4,16 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-# Read-only Classroom access, plus the signed-in email (to check who is allowed in).
+# Classroom access, plus the signed-in email (to check who is allowed in).
+# classroom.coursework.students lets the teacher's app read AND write assignments, grades and
+# returned work. Reading courses and rosters stays read-only.
 GOOGLE_SCOPES = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/classroom.courses.readonly",
     "https://www.googleapis.com/auth/classroom.rosters.readonly",
     "https://www.googleapis.com/auth/classroom.profile.emails",
-    "https://www.googleapis.com/auth/classroom.coursework.students.readonly",
+    "https://www.googleapis.com/auth/classroom.coursework.students",
 ]
 MCP_SCOPE = "classroom"
 
@@ -26,6 +28,9 @@ class Settings:
     timezone: str = "Asia/Dhaka"
     host: str = "0.0.0.0"
     port: int = 8000
+    # Safety switch. False (the default) = set_grade and return_submission only SAY what they
+    # would do and change nothing. Set CLASSROOM_WRITES_LIVE=true on the host to let them act.
+    writes_live: bool = False
 
     @property
     def mcp_url(self) -> str:
@@ -54,4 +59,5 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         allowed_emails=allowed,
         timezone=e.get("TIMEZONE", "Asia/Dhaka"),
         port=int(e.get("PORT", "8000")),
+        writes_live=e.get("CLASSROOM_WRITES_LIVE", "").strip().lower() in ("1", "true", "yes", "on"),
     )

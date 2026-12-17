@@ -1,4 +1,4 @@
-"""MCP server: read-only Classroom tools behind Google sign-in."""
+"""MCP server: Classroom tools (read, post assignments, grade, return) behind Google sign-in."""
 from __future__ import annotations
 
 import argparse
@@ -22,22 +22,30 @@ from .provider import GOOGLE_TOKEN_URL, ClassroomProvider
 
 log = logging.getLogger("classroom_mcp")
 
-INSTRUCTIONS = """Read-only Google Classroom helper for a teacher.
+INSTRUCTIONS = """Google Classroom helper for a teacher.
 - Use find_course to turn a name like "9702" into a course id.
 - get_missing_work lists students who have not turned in work whose deadline has passed.
-- All tools only read. Nothing here sends email or changes grades."""
+- get_pending_submissions lists turned-in scripts that are not returned yet (the "still to mark" list).
+- create_assignment posts an assignment (as a DRAFT unless publish=true).
+- set_grade writes a mark; return_submission gives the work back to the student.
+  Call set_grade first, then return_submission. Both can act only on assignments that THIS connector created.
+- set_grade and return_submission are in dry-run mode unless the server owner turned writes on:
+  when a result says dry_run=true, nothing was changed in Classroom. Always tell the teacher which mode you saw.
+- Nothing here sends email. Marked papers must be delivered another way (for example Drive sharing)."""
 
 HOME_HTML = (
     "<!doctype html><title>Classroom MCP</title><h1>Classroom MCP</h1>"
-    "<p>A private, read-only connector that lets one teacher's Claude assistant read their own "
-    "Google Classroom courses, deadlines and submissions. It is not a public service.</p>"
+    "<p>A private connector that lets one teacher's Claude assistant read their own "
+    "Google Classroom courses, deadlines and submissions, post assignments, and grade and return student work. "
+    "It is not a public service.</p>"
     "<p><a href='/privacy'>Privacy policy</a></p>"
 )
 PRIVACY_HTML = (
     "<!doctype html><title>Classroom MCP privacy policy</title><h1>Privacy policy</h1>"
     "<p>Classroom MCP is a private tool used by a single teacher. Only accounts on its allow-list can sign in.</p>"
-    "<p>After sign-in it reads, with read-only access, the signed-in teacher's own Google Classroom courses, "
-    "rosters, assignments and student submissions, only when the teacher's Claude assistant asks for them.</p>"
+    "<p>After sign-in it reads the signed-in teacher's own Google Classroom courses, "
+    "rosters, assignments and student submissions, only when the teacher's Claude assistant asks for them. "
+    "When the teacher asks, it can also post assignments, set grades and return student work in the teacher's own courses.</p>"
     "<p>It does not keep this data: nothing is written to a database or disk, and nothing is sold, shared or used "
     "for advertising. Sign-in tokens are encrypted and held only inside the tokens given to the teacher's own Claude. "
     "Google user data is used only to answer the teacher's requests.</p>"
@@ -124,6 +132,36 @@ def register_tools(mcp: MCPServer, settings: Settings, service_factory=None) -> 
     def get_submissions(course_id: str, course_work_id: str) -> dict[str, Any]:
         """Every student's submission for one assignment: state, late flag, grade and attached files."""
         return {"submissions": guard(lambda: room().submission_details(course_id, course_work_id))}
+
+    @mcp.tool()
+    def get_pending_submissions(course_id: str | None = None) -> dict[str, Any]:
+        """Turned-in student work that has not been returned yet, with the files to mark and each
+        submission_id. Returned work drops off this list by itself. Leave course_id empty for every course."""
+        return {"pending": guard(lambda: room().pending_submissions(course_id))}
+
+    @mcp.tool()
+    def create_assignment(course_id: str, title: str, description: str = "", max_points: float | None = None,
+                          due: str | None = None, drive_file_ids: list[str] | None = None,
+                          links: list[str] | None = None, publish: bool = False) -> dict[str, Any]:
+        """Post an assignment in a course. `due` is "YYYY-MM-DD HH:MM" in the teacher's time zone.
+        `drive_file_ids` are attached to students as view-only. Saved as a DRAFT unless publish=true.
+        Only assignments created here can be graded and returned by this connector later, so set max_points."""
+        return guard(lambda: room().create_coursework(course_id, title, description, max_points, due,
+                                                       drive_file_ids, links, publish))
+
+    @mcp.tool()
+    def set_grade(course_id: str, course_work_id: str, submission_id: str, grade: float) -> dict[str, Any]:
+        """Write a grade (0 to the assignment's max points) on one student's submission. In dry-run mode
+        it only reports what it would do (dry_run=true in the result). Does not return the work."""
+        return guard(lambda: room().set_grade(course_id, course_work_id, submission_id, grade, settings.writes_live))
+
+    @mcp.tool()
+    def return_submission(course_id: str, course_work_id: str, submission_id: str,
+                          allow_ungraded: bool = False) -> dict[str, Any]:
+        """Return one turned-in submission to the student. Refuses if no grade is set yet, unless
+        allow_ungraded=true. In dry-run mode it only reports what it would do (dry_run=true in the result)."""
+        return guard(lambda: room().return_submission(course_id, course_work_id, submission_id,
+                                                       settings.writes_live, allow_ungraded))
 
 
 def build_server(settings: Settings, service_factory=None) -> tuple[MCPServer, ClassroomProvider]:
