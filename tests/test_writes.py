@@ -135,6 +135,50 @@ def test_create_rejects_bad_input_before_calling_google(kwargs):
     cw.create.assert_not_called()
 
 
+# ---------- assign to specific students
+def svc_with_roster():
+    svc, cw, _ = make_service()
+    cw.create.return_value.execute.return_value = {"id": "new", "title": "T", "state": "DRAFT"}
+    students = svc.courses.return_value.students.return_value
+    students.list.return_value.execute.return_value = {"students": [
+        {"userId": "u1", "profile": {"name": {"fullName": "Alice Rahman"}, "emailAddress": "alice@x.test"}},
+        {"userId": "u2", "profile": {"name": {"fullName": "Alice Khan"}, "emailAddress": "akhan@x.test"}},
+        {"userId": "u3", "profile": {"name": {"fullName": "Bob Das"}, "emailAddress": "bob@x.test"}},
+    ]}
+    return svc, cw
+
+
+def test_create_for_specific_students_by_email():
+    svc, cw = svc_with_roster()
+    out = room(svc).create_coursework("c1", "T", students=["alice@x.test", "bob@x.test"])
+    body = created_body(svc)
+    assert body["assigneeMode"] == "INDIVIDUAL_STUDENTS"
+    assert body["individualStudentsOptions"] == {"studentIds": ["u1", "u3"]}
+    assert [a["email"] for a in out["assigned_to"]] == ["alice@x.test", "bob@x.test"]
+
+
+def test_create_without_students_is_whole_class():
+    svc, cw = svc_with_roster()
+    out = room(svc).create_coursework("c1", "T")
+    body = created_body(svc)
+    assert "assigneeMode" not in body and "individualStudentsOptions" not in body
+    assert out["assigned_to"] == "whole class"
+
+
+@pytest.mark.parametrize("wanted", [["Alice"], ["nobody@x.test"], ["  "]])
+def test_ambiguous_unknown_or_empty_student_posts_nothing(wanted):
+    svc, cw = svc_with_roster()
+    with pytest.raises(ClassroomError, match="Nothing was posted"):
+        room(svc).create_coursework("c1", "T", students=wanted)
+    cw.create.assert_not_called()
+
+
+def test_student_matched_by_unique_name_part():
+    svc, cw = svc_with_roster()
+    room(svc).create_coursework("c1", "T", students=["bob das"])
+    assert created_body(svc)["individualStudentsOptions"] == {"studentIds": ["u3"]}
+
+
 # ---------- Google errors become readable
 def test_403_explains_what_to_do():
     svc, cw, _ = make_service()
