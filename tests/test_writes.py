@@ -165,7 +165,7 @@ def test_create_without_students_is_whole_class():
     assert out["assigned_to"] == "whole class"
 
 
-@pytest.mark.parametrize("wanted", [["Alice"], ["nobody@x.test"], ["  "]])
+@pytest.mark.parametrize("wanted", [["Alice"], ["Bob"], ["nobody@x.test"], ["  "], []])
 def test_ambiguous_unknown_or_empty_student_posts_nothing(wanted):
     svc, cw = svc_with_roster()
     with pytest.raises(ClassroomError, match="Nothing was posted"):
@@ -173,7 +173,7 @@ def test_ambiguous_unknown_or_empty_student_posts_nothing(wanted):
     cw.create.assert_not_called()
 
 
-def test_student_matched_by_unique_name_part():
+def test_student_matched_by_full_name_in_any_case():
     svc, cw = svc_with_roster()
     room(svc).create_coursework("c1", "T", students=["bob das"])
     assert created_body(svc)["individualStudentsOptions"] == {"studentIds": ["u3"]}

@@ -1,10 +1,12 @@
 """Thin wrapper over the Google Classroom API plus the deadline logic.
 
-Reads are plain. The three writes (create_coursework, set_grade, return_submission) check
-everything first, and set_grade / return_submission only act when `live` is True.
+Reads are plain. Every write checks everything first. New posts are drafts unless told to publish
+or schedule, delete_post needs a code from a first "show me" call, and set_grade /
+return_submission only act when `live` is True.
 """
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -12,6 +14,10 @@ from zoneinfo import ZoneInfo
 from googleapiclient.errors import HttpError
 
 NOT_SUBMITTED = {"NEW", "CREATED", "RECLAIMED_BY_STUDENT"}
+KINDS = ("assignment", "question", "material", "announcement")
+MAX_ATTACHMENTS = 20  # Google's limit per post
+RECONNECT = ("the connector was signed in before it had this permission, so reconnect it in Claude and "
+             "approve every permission Google shows")
 
 
 class ClassroomError(Exception):
@@ -29,10 +35,9 @@ def _call(request, what: str) -> dict[str, Any]:
     except HttpError as e:
         if e.status_code == 403:
             raise ClassroomError(
-                f"Google refused to {what} (403). Two common causes: (1) the connector was signed in "
-                "before write permission existed, so reconnect it in Claude and approve the new "
-                "permission; (2) this assignment was not created by this connector, and Google only "
-                f"lets the app that created an assignment change its grades. Google said: {_reason(e)}"
+                f"Google refused to {what} (403). Two common causes: (1) {RECONNECT}; (2) this post was "
+                "not created by this connector, and Google only lets the app that created a post change it, "
+                f"delete it or grade it. Google said: {_reason(e)}"
             ) from e
         raise ClassroomError(f"Google Classroom said no while trying to {what} ({e.status_code}): {_reason(e)}") from e
 
@@ -55,7 +60,8 @@ def _paged(request_fn, key: str, **kwargs) -> list[dict[str, Any]]:
         try:
             resp = request_fn(pageToken=token, **kwargs).execute()
         except HttpError as e:
-            raise ClassroomError(f"Google Classroom said no ({e.status_code}): {getattr(e, 'reason', e)}") from e
+            hint = f" Most likely {RECONNECT}." if e.status_code == 403 else ""
+            raise ClassroomError(f"Google Classroom said no ({e.status_code}): {_reason(e)}.{hint}") from e
         out.extend(resp.get(key, []))
         token = resp.get("nextPageToken")
         if not token:
@@ -202,64 +208,96 @@ class Classroom:
         return _call(self.svc.courses().courseWork().studentSubmissions().get(
             courseId=course_id, courseWorkId=coursework_id, id=submission_id), "read the submission")
 
-    # ---- writes
-    def create_coursework(self, course_id: str, title: str, description: str = "", max_points: float | None = None,
-                          due: str | None = None, drive_file_ids: list[str] | None = None,
-                          links: list[str] | None = None, publish: bool = False,
-                          students: list[str] | None = None) -> dict[str, Any]:
-        """Post an assignment. `due` is 'YYYY-MM-DD HH:MM' in the teacher's own time zone.
-        Posted as a DRAFT unless publish=True, so nothing reaches students by accident.
-        `students` (emails or full names) limits the assignment to those students only; leave it
-        empty to give it to the whole class."""
-        if not title.strip():
-            raise ClassroomError("The assignment needs a title.")
-        if max_points is not None and max_points <= 0:
-            raise ClassroomError("max_points must be more than 0.")
-        body: dict[str, Any] = {
-            "title": title.strip(), "description": description, "workType": "ASSIGNMENT",
-            "state": "PUBLISHED" if publish else "DRAFT",
-        }
+    # ---- pieces shared by every kind of post
+    def _parse_local(self, text: str, field: str) -> datetime:
+        try:
+            return datetime.strptime(text.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=self.tz)
+        except ValueError as e:
+            raise ClassroomError(f"{field} must look like 2026-12-20 18:00 (teacher's time zone).") from e
+
+    @staticmethod
+    def _due_fields(due: datetime) -> dict[str, Any]:
+        utc = due.astimezone(timezone.utc)
+        return {"dueDate": {"year": utc.year, "month": utc.month, "day": utc.day},
+                "dueTime": {"hours": utc.hour, "minutes": utc.minute}}
+
+    def _schedule_field(self, schedule_at: str) -> str:
+        when = self._parse_local(schedule_at, "schedule_at")
+        if when <= self._now():
+            raise ClassroomError("schedule_at is already in the past. Nothing was changed.")
+        return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _create(self, course_id: str, kind: str, body: dict[str, Any], *, drive_file_ids: list[str] | None,
+                links: list[str] | None, publish: bool, schedule_at: str | None, students: list[str] | None,
+                topic: str | None = None, due: str | None = None) -> dict[str, Any]:
+        """Add the parts every post shares, then create it. Any problem raises before Google is asked to post."""
+        if publish and schedule_at:
+            raise ClassroomError("Choose publish now or schedule_at, not both. Nothing was posted.")
+        body["state"] = "PUBLISHED" if publish else "DRAFT"
+        if schedule_at:
+            body["scheduledTime"] = self._schedule_field(schedule_at)
+        if due:
+            due_at = self._parse_local(due, "due")
+            if schedule_at and due_at <= self._parse_local(schedule_at, "schedule_at"):
+                raise ClassroomError("The deadline is before the post would appear. Nothing was posted.")
+            body.update(self._due_fields(due_at))
+        materials = [{"driveFile": {"driveFile": {"id": i}, "shareMode": "VIEW"}} for i in (drive_file_ids or [])]
+        materials += [{"link": {"url": u}} for u in (links or [])]
+        if len(materials) > MAX_ATTACHMENTS:
+            raise ClassroomError(f"A post can have at most {MAX_ATTACHMENTS} files and links. Nothing was posted.")
+        if materials:
+            body["materials"] = materials
         picked: list[dict[str, str]] = []
-        if students:
+        if students is not None:  # an empty list is refused: it must never turn into "everyone"
             picked = self._resolve_students(course_id, students)
             body["assigneeMode"] = "INDIVIDUAL_STUDENTS"
             body["individualStudentsOptions"] = {"studentIds": [p["user_id"] for p in picked]}
-        if max_points is not None:
-            body["maxPoints"] = max_points
-        if due:
-            try:
-                local = datetime.strptime(due.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=self.tz)
-            except ValueError as e:
-                raise ClassroomError("due must look like 2026-12-20 18:00 (teacher's time zone).") from e
-            utc = local.astimezone(timezone.utc)
-            body["dueDate"] = {"year": utc.year, "month": utc.month, "day": utc.day}
-            body["dueTime"] = {"hours": utc.hour, "minutes": utc.minute}
-        materials = [{"driveFile": {"driveFile": {"id": i}, "shareMode": "VIEW"}} for i in (drive_file_ids or [])]
-        materials += [{"link": {"url": u}} for u in (links or [])]
-        if materials:
-            body["materials"] = materials
-        cw = _call(self.svc.courses().courseWork().create(courseId=course_id, body=body), "post the assignment")
-        out = {"course_work_id": cw.get("id"), "title": cw.get("title"), "state": cw.get("state"),
-               "max_points": cw.get("maxPoints"), "link": cw.get("alternateLink"),
-               "assigned_to": "whole class"}
-        if picked:
-            out["assigned_to"] = [{"name": p["name"], "email": p["email"]} for p in picked]
+        if topic:
+            body["topicId"] = self._topic_id(course_id, topic)
+        post = _call(self._api(kind).create(courseId=course_id, body=body), f"post the {kind}")
+        out = self._post_row(kind, post)
+        out["assigned_to"] = [{"name": p["name"], "email": p["email"]} for p in picked] if picked else "whole class"
         return out
 
+    def _api(self, kind: str):
+        courses = self.svc.courses()
+        if kind in ("assignment", "question"):
+            return courses.courseWork()
+        if kind == "material":
+            return courses.courseWorkMaterials()
+        if kind == "announcement":
+            return courses.announcements()
+        raise ClassroomError(f"kind must be one of: {', '.join(KINDS)}.")
+
+    def _post_row(self, kind: str, post: dict[str, Any]) -> dict[str, Any]:
+        row = {"kind": kind, "post_id": post.get("id"), "state": post.get("state"),
+               "link": post.get("alternateLink")}
+        if kind == "announcement":
+            row["text"] = post.get("text", "")
+        else:
+            row["title"] = post.get("title", "")
+        if kind in ("assignment", "question"):
+            row["course_work_id"] = post.get("id")
+            row["max_points"] = post.get("maxPoints")
+            row["due"] = self.local(due_datetime(post, self.tz))
+        if post.get("scheduledTime") and post.get("state") == "DRAFT":
+            row["scheduled_for"] = self.local(datetime.fromisoformat(post["scheduledTime"].replace("Z", "+00:00")))
+        return row
+
     def _resolve_students(self, course_id: str, wanted: list[str]) -> list[dict[str, str]]:
-        """Match each requested email or name to exactly one student in the course.
-        Refuses (so nothing is posted) if any entry is missing or matches more than one student."""
+        """Match each email or full name to exactly one student in the course. Part of a name is never
+        enough (it could be someone else), so it only produces a suggestion and nothing is posted."""
         roster = self.roster(course_id)
         picked: dict[str, dict[str, str]] = {}
         for raw in wanted:
             key = raw.strip().lower()
             if not key:
                 continue
-            exact = [(uid, s) for uid, s in roster.items()
-                     if s["email"].lower() == key or s["name"].lower() == key]
-            hits = exact or [(uid, s) for uid, s in roster.items() if key in s["name"].lower()]
+            hits = [(uid, s) for uid, s in roster.items() if key in (s["email"].lower(), s["name"].lower())]
             if not hits:
-                raise ClassroomError(f"No student in this course matches '{raw}'. Nothing was posted.")
+                close = [f"{s['name']} <{s['email']}>" for s in roster.values() if key in s["name"].lower()]
+                hint = f" Did you mean: {', '.join(close)}?" if close else ""
+                raise ClassroomError(f"No student in this course is exactly '{raw}'.{hint} Nothing was posted.")
             if len(hits) > 1:
                 names = ", ".join(f"{s['name']} <{s['email']}>" for _, s in hits)
                 raise ClassroomError(f"'{raw}' matches more than one student ({names}). "
@@ -267,9 +305,192 @@ class Classroom:
             uid, s = hits[0]
             picked[uid] = {"user_id": uid, "name": s["name"], "email": s["email"]}
         if not picked:
-            raise ClassroomError("The students list was empty. Nothing was posted.")
+            raise ClassroomError("The students list was empty. Leave students out completely to mean the "
+                                 "whole class. Nothing was posted.")
         return list(picked.values())
 
+    # ---- topics
+    def topics(self, course_id: str) -> list[dict[str, Any]]:
+        rows = _paged(self.svc.courses().topics().list, "topic", courseId=course_id, pageSize=100)
+        return [{"topic_id": t["topicId"], "name": t.get("name", "")} for t in rows]
+
+    def _topic_id(self, course_id: str, name: str) -> str:
+        topics = self.topics(course_id)
+        for t in topics:
+            if t["name"].strip().lower() == name.strip().lower():
+                return t["topic_id"]
+        have = ", ".join(t["name"] for t in topics) or "none yet"
+        raise ClassroomError(f"There is no topic called '{name}' (topics here: {have}). "
+                             "Create it first with create_topic. Nothing was changed.")
+
+    def create_topic(self, course_id: str, name: str) -> dict[str, Any]:
+        name = name.strip()
+        if not name:
+            raise ClassroomError("The topic needs a name.")
+        if any(t["name"].strip().lower() == name.lower() for t in self.topics(course_id)):
+            raise ClassroomError(f"A topic called '{name}' already exists. Nothing was changed.")
+        t = _call(self.svc.courses().topics().create(courseId=course_id, body={"name": name}), "create the topic")
+        return {"topic_id": t.get("topicId"), "name": t.get("name")}
+
+    # ---- creating posts
+    @staticmethod
+    def _titled(title: str, description: str, max_points: float | None = None) -> dict[str, Any]:
+        if not title.strip():
+            raise ClassroomError("The post needs a title.")
+        if max_points is not None and max_points <= 0:
+            raise ClassroomError("max_points must be more than 0.")
+        body: dict[str, Any] = {"title": title.strip(), "description": description}
+        if max_points is not None:
+            body["maxPoints"] = max_points
+        return body
+
+    def create_coursework(self, course_id: str, title: str, description: str = "", max_points: float | None = None,
+                          due: str | None = None, drive_file_ids: list[str] | None = None,
+                          links: list[str] | None = None, publish: bool = False,
+                          students: list[str] | None = None, topic: str | None = None,
+                          schedule_at: str | None = None) -> dict[str, Any]:
+        """Post an assignment. `due` and `schedule_at` are 'YYYY-MM-DD HH:MM' in the teacher's own time zone.
+        A DRAFT unless publish=True, so nothing reaches students by accident. `students` (emails or
+        full names) limits it to those students; leave it out (None) for the whole class."""
+        body = {**self._titled(title, description, max_points), "workType": "ASSIGNMENT"}
+        return self._create(course_id, "assignment", body, drive_file_ids=drive_file_ids, links=links,
+                            publish=publish, schedule_at=schedule_at, students=students, topic=topic, due=due)
+
+    def create_question(self, course_id: str, title: str, choices: list[str] | None = None, description: str = "",
+                        max_points: float | None = None, due: str | None = None,
+                        drive_file_ids: list[str] | None = None, links: list[str] | None = None,
+                        publish: bool = False, students: list[str] | None = None, topic: str | None = None,
+                        schedule_at: str | None = None) -> dict[str, Any]:
+        """Post a question: multiple choice when `choices` is given, otherwise short answer."""
+        body = {**self._titled(title, description, max_points), "workType": "SHORT_ANSWER_QUESTION"}
+        if choices is not None:
+            clean = [c.strip() for c in choices]
+            if len(clean) < 2 or not all(clean) or len({c.lower() for c in clean}) != len(clean):
+                raise ClassroomError("Multiple choice needs at least 2 different, non-empty choices. Nothing was posted.")
+            body["workType"] = "MULTIPLE_CHOICE_QUESTION"
+            body["multipleChoiceQuestion"] = {"choices": clean}
+        return self._create(course_id, "question", body, drive_file_ids=drive_file_ids, links=links,
+                            publish=publish, schedule_at=schedule_at, students=students, topic=topic, due=due)
+
+    def create_material(self, course_id: str, title: str, description: str = "",
+                        drive_file_ids: list[str] | None = None, links: list[str] | None = None,
+                        publish: bool = False, students: list[str] | None = None, topic: str | None = None,
+                        schedule_at: str | None = None) -> dict[str, Any]:
+        """Share notes, slides or links that students do not have to hand in."""
+        return self._create(course_id, "material", self._titled(title, description), drive_file_ids=drive_file_ids,
+                            links=links, publish=publish, schedule_at=schedule_at, students=students, topic=topic)
+
+    def create_announcement(self, course_id: str, text: str, drive_file_ids: list[str] | None = None,
+                            links: list[str] | None = None, publish: bool = False,
+                            students: list[str] | None = None, schedule_at: str | None = None) -> dict[str, Any]:
+        """Post a message in the class Stream."""
+        if not text.strip():
+            raise ClassroomError("The announcement needs some text.")
+        return self._create(course_id, "announcement", {"text": text.strip()}, drive_file_ids=drive_file_ids,
+                            links=links, publish=publish, schedule_at=schedule_at, students=students)
+
+    # ---- finding, editing and deleting posts
+    def posts(self, course_id: str, kind: str = "all") -> list[dict[str, Any]]:
+        """Published posts and drafts, most recently changed first."""
+        if kind != "all" and kind not in KINDS:
+            raise ClassroomError(f"kind must be all or one of: {', '.join(KINDS)}.")
+        states = ["PUBLISHED", "DRAFT"]
+        found: list[tuple[str, dict[str, Any]]] = []
+        if kind in ("all", "announcement"):
+            found += [("announcement", p) for p in _paged(self._api("announcement").list, "announcements",
+                      courseId=course_id, announcementStates=states, pageSize=100)]
+        if kind in ("all", "material"):
+            found += [("material", p) for p in _paged(self._api("material").list, "courseWorkMaterial",
+                      courseId=course_id, courseWorkMaterialStates=states, pageSize=100)]
+        if kind in ("all", "assignment", "question"):
+            for p in _paged(self._api("assignment").list, "courseWork",
+                            courseId=course_id, courseWorkStates=states, pageSize=100):
+                found.append((self._work_kind(p), p))
+        found = [f for f in found if kind in ("all", f[0])]
+        found.sort(key=lambda f: f[1].get("updateTime", ""), reverse=True)
+        return [self._post_row(k, p) for k, p in found]
+
+    @staticmethod
+    def _work_kind(cw: dict[str, Any]) -> str:
+        return "question" if str(cw.get("workType", "")).endswith("_QUESTION") else "assignment"
+
+    def _get_post(self, course_id: str, kind: str, post_id: str) -> dict[str, Any]:
+        post = _call(self._api(kind).get(courseId=course_id, id=post_id), f"read the {kind}")
+        if kind in ("assignment", "question") and self._work_kind(post) != kind:
+            raise ClassroomError(f"That post is not a {kind}, it is a {self._work_kind(post)}. Nothing was changed.")
+        return post
+
+    def edit_post(self, course_id: str, kind: str, post_id: str, title: str | None = None, text: str | None = None,
+                  due: str | None = None, remove_due: bool = False, max_points: float | None = None,
+                  topic: str | None = None, schedule_at: str | None = None, publish: bool = False) -> dict[str, Any]:
+        """Change only the parts that are given. `text` is the announcement's message, or the description
+        of any other post. Google does not allow changing the attached files."""
+        api = self._api(kind)
+        if kind == "announcement" and (title is not None or topic):
+            raise ClassroomError("Announcements have no title or topic. Nothing was changed.")
+        if kind in ("announcement", "material") and (due or remove_due or max_points is not None):
+            raise ClassroomError("Only assignments and questions have deadlines and marks. Nothing was changed.")
+        if due and remove_due:
+            raise ClassroomError("Choose a new deadline or remove_due, not both. Nothing was changed.")
+        if publish and schedule_at:
+            raise ClassroomError("Choose publish now or schedule_at, not both. Nothing was changed.")
+        body: dict[str, Any] = {}
+        mask: list[str] = []
+        if title is not None:
+            if not title.strip():
+                raise ClassroomError("The title cannot be empty. Nothing was changed.")
+            body["title"] = title.strip()
+        if text is not None:
+            if kind == "announcement" and not text.strip():
+                raise ClassroomError("The announcement cannot be empty. Nothing was changed.")
+            body["text" if kind == "announcement" else "description"] = text
+        if due:
+            body.update(self._due_fields(self._parse_local(due, "due")))
+        if remove_due:
+            mask += ["dueDate", "dueTime"]  # named in the mask but absent from the body = cleared
+        if max_points is not None:
+            if max_points <= 0:
+                raise ClassroomError("max_points must be more than 0. Nothing was changed.")
+            body["maxPoints"] = max_points
+        if schedule_at:
+            body["scheduledTime"] = self._schedule_field(schedule_at)
+        if publish:
+            body["state"] = "PUBLISHED"
+        if not (body or mask or topic):
+            raise ClassroomError("Nothing to change was given.")
+        current = self._get_post(course_id, kind, post_id)
+        if schedule_at and current.get("state") != "DRAFT":
+            raise ClassroomError("This post is already published, so it cannot be scheduled. Nothing was changed.")
+        if topic:
+            body["topicId"] = self._topic_id(course_id, topic)
+        mask = list(body) + mask
+        post = _call(api.patch(courseId=course_id, id=post_id, updateMask=",".join(mask), body=body),
+                     f"change the {kind}")
+        return {**self._post_row(kind, post), "changed": mask}
+
+    def delete_post(self, course_id: str, kind: str, post_id: str, confirm_code: str = "") -> dict[str, Any]:
+        """Two steps. Without a code: show what would go and give a code. With that code: delete.
+        The code depends on the post's last change, so it stops working if the post is edited meanwhile."""
+        post = self._get_post(course_id, kind, post_id)
+        row = self._post_row(kind, post)
+        turned_in = 0
+        if kind in ("assignment", "question"):
+            turned_in = sum(1 for s in self.submissions(course_id, post_id)
+                            if s.get("state") in ("TURNED_IN", "RETURNED"))
+            row["student_work_turned_in"] = turned_in
+        seed = f"{course_id}|{kind}|{post_id}|{post.get('updateTime')}|{turned_in}"
+        code = hashlib.sha256(seed.encode()).hexdigest()[:8]
+        if not confirm_code:
+            return {"deleted": False, "would_delete": row, "confirm_code": code,
+                    "message": "Nothing was deleted yet. Show this to the teacher. Only after they say yes, call "
+                               "delete_post again with this confirm_code. It cannot be undone from here."}
+        if confirm_code != code:
+            raise ClassroomError("That confirm_code is wrong, or the post changed since it was shown. Nothing was "
+                                 "deleted. Call delete_post without a code to look again.")
+        _call(self._api(kind).delete(courseId=course_id, id=post_id), f"delete the {kind}")
+        return {"deleted": True, "was": row}
+
+    # ---- grading
     def set_grade(self, course_id: str, coursework_id: str, submission_id: str, grade: float,
                   live: bool) -> dict[str, Any]:
         cw = self.get_coursework(course_id, coursework_id)

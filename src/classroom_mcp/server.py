@@ -1,4 +1,4 @@
-"""MCP server: Classroom tools (read, post assignments, grade, return) behind Google sign-in."""
+"""MCP server: Classroom tools (read, post, edit, delete, grade, return) behind Google sign-in."""
 from __future__ import annotations
 
 import argparse
@@ -26,7 +26,16 @@ INSTRUCTIONS = """Google Classroom helper for a teacher.
 - Use find_course to turn a name like "9702" into a course id.
 - get_missing_work lists students who have not turned in work whose deadline has passed.
 - get_pending_submissions lists turned-in scripts that are not returned yet (the "still to mark" list).
-- create_assignment posts an assignment (as a DRAFT unless publish=true).
+- create_assignment, post_question, post_material and post_announcement make posts. Each is a DRAFT unless
+  publish=true (students see it at once) or schedule_at is given (students see it at that time).
+  Before publishing or scheduling, show the teacher the class, who gets it, the text, files, marks and
+  deadline, and wait for their yes. When unsure who should get it, ask. Never guess a student.
+- list_posts finds a post's kind and post_id, drafts included. edit_post changes a post.
+- delete_post needs two calls: the first only shows the post and gives a confirm_code; call it again with
+  that code only after the teacher has said yes to deleting that post.
+- edit_post and delete_post work only on posts THIS connector created. Attached files cannot be swapped on an
+  existing post: post it again and delete the old one.
+- list_topics and create_topic manage the headings on the Classwork page.
 - set_grade writes a mark; return_submission gives the work back to the student.
   Call set_grade first, then return_submission. Both can act only on assignments that THIS connector created.
 - set_grade and return_submission are in dry-run mode unless the server owner turned writes on:
@@ -36,7 +45,7 @@ INSTRUCTIONS = """Google Classroom helper for a teacher.
 HOME_HTML = (
     "<!doctype html><title>Classroom MCP</title><h1>Classroom MCP</h1>"
     "<p>A private connector that lets one teacher's Claude assistant read their own "
-    "Google Classroom courses, deadlines and submissions, post assignments, and grade and return student work. "
+    "Google Classroom courses, deadlines and submissions, post and manage class posts, and grade and return student work. "
     "It is not a public service.</p>"
     "<p><a href='/privacy'>Privacy policy</a></p>"
 )
@@ -44,8 +53,9 @@ PRIVACY_HTML = (
     "<!doctype html><title>Classroom MCP privacy policy</title><h1>Privacy policy</h1>"
     "<p>Classroom MCP is a private tool used by a single teacher. Only accounts on its allow-list can sign in.</p>"
     "<p>After sign-in it reads the signed-in teacher's own Google Classroom courses, "
-    "rosters, assignments and student submissions, only when the teacher's Claude assistant asks for them. "
-    "When the teacher asks, it can also post assignments, set grades and return student work in the teacher's own courses.</p>"
+    "rosters, topics, posts and student submissions, only when the teacher's Claude assistant asks for them. "
+    "When the teacher asks, it can also create, edit and delete assignments, questions, materials, announcements and topics, "
+    "set grades and return student work in the teacher's own courses.</p>"
     "<p>It does not keep this data: nothing is written to a database or disk, and nothing is sold, shared or used "
     "for advertising. Sign-in tokens are encrypted and held only inside the tokens given to the teacher's own Claude. "
     "Google user data is used only to answer the teacher's requests.</p>"
@@ -143,15 +153,79 @@ def register_tools(mcp: MCPServer, settings: Settings, service_factory=None) -> 
     def create_assignment(course_id: str, title: str, description: str = "", max_points: float | None = None,
                           due: str | None = None, drive_file_ids: list[str] | None = None,
                           links: list[str] | None = None, publish: bool = False,
-                          students: list[str] | None = None) -> dict[str, Any]:
-        """Post an assignment in a course. `due` is "YYYY-MM-DD HH:MM" in the teacher's time zone.
-        `drive_file_ids` are attached to students as view-only. Saved as a DRAFT unless publish=true.
-        `students` is an optional list of student emails (or full names) to give the assignment to
-        ONLY those students; leave it out for the whole class. If a name is unknown or matches two
-        students, nothing is posted. The result's assigned_to shows who got it.
+                          students: list[str] | None = None, topic: str | None = None,
+                          schedule_at: str | None = None) -> dict[str, Any]:
+        """Post an assignment in a course. `due` and `schedule_at` are "YYYY-MM-DD HH:MM" in the teacher's
+        time zone. `drive_file_ids` are attached to students as view-only. Saved as a DRAFT unless
+        publish=true (now) or schedule_at (later) is given.
+        `students`: exact emails or full names, to give it to ONLY those students; leave it out for the
+        whole class. If any is not an exact match, nothing is posted. assigned_to in the result shows who got it.
+        `topic`: the name of an existing topic (see list_topics).
         Only assignments created here can be graded and returned by this connector later, so set max_points."""
         return guard(lambda: room().create_coursework(course_id, title, description, max_points, due,
-                                                       drive_file_ids, links, publish, students))
+                                                       drive_file_ids, links, publish, students, topic, schedule_at))
+
+    @mcp.tool()
+    def post_question(course_id: str, title: str, choices: list[str] | None = None, description: str = "",
+                      max_points: float | None = None, due: str | None = None,
+                      drive_file_ids: list[str] | None = None, links: list[str] | None = None,
+                      publish: bool = False, students: list[str] | None = None, topic: str | None = None,
+                      schedule_at: str | None = None) -> dict[str, Any]:
+        """Post one question; `title` is the question itself. With `choices` (2 or more) it is multiple choice,
+        without them it is a short answer. Classroom has no place for the correct choice, so do not put it in
+        the post. The other options work as in create_assignment."""
+        return guard(lambda: room().create_question(course_id, title, choices, description, max_points, due,
+                                                    drive_file_ids, links, publish, students, topic, schedule_at))
+
+    @mcp.tool()
+    def post_material(course_id: str, title: str, description: str = "", drive_file_ids: list[str] | None = None,
+                      links: list[str] | None = None, publish: bool = False, students: list[str] | None = None,
+                      topic: str | None = None, schedule_at: str | None = None) -> dict[str, Any]:
+        """Share class material (notes, slides, links) that students do not hand in.
+        The options work as in create_assignment."""
+        return guard(lambda: room().create_material(course_id, title, description, drive_file_ids, links, publish,
+                                                    students, topic, schedule_at))
+
+    @mcp.tool()
+    def post_announcement(course_id: str, text: str, drive_file_ids: list[str] | None = None,
+                          links: list[str] | None = None, publish: bool = False,
+                          students: list[str] | None = None, schedule_at: str | None = None) -> dict[str, Any]:
+        """Post a message in the class Stream. The options work as in create_assignment."""
+        return guard(lambda: room().create_announcement(course_id, text, drive_file_ids, links, publish,
+                                                        students, schedule_at))
+
+    @mcp.tool()
+    def list_topics(course_id: str) -> dict[str, Any]:
+        """The topics (headings on the Classwork page) of a course."""
+        return {"topics": guard(lambda: room().topics(course_id))}
+
+    @mcp.tool()
+    def create_topic(course_id: str, name: str) -> dict[str, Any]:
+        """Add a topic to a course. Students can see topics once something is posted under them."""
+        return guard(lambda: room().create_topic(course_id, name))
+
+    @mcp.tool()
+    def list_posts(course_id: str, kind: str = "all") -> dict[str, Any]:
+        """Published posts, drafts and scheduled posts with their kind and post_id, newest change first.
+        kind = "all", "assignment", "question", "material" or "announcement"."""
+        return {"posts": guard(lambda: room().posts(course_id, kind))}
+
+    @mcp.tool()
+    def edit_post(course_id: str, kind: str, post_id: str, title: str | None = None, text: str | None = None,
+                  due: str | None = None, remove_due: bool = False, max_points: float | None = None,
+                  topic: str | None = None, schedule_at: str | None = None, publish: bool = False) -> dict[str, Any]:
+        """Change a post this connector created; only the parts you give are changed. `text` is an
+        announcement's message, or the description of any other post. publish=true makes a draft visible now;
+        schedule_at sets when a draft will appear. Files and the list of students cannot be changed here."""
+        return guard(lambda: room().edit_post(course_id, kind, post_id, title, text, due, remove_due, max_points,
+                                              topic, schedule_at, publish))
+
+    @mcp.tool()
+    def delete_post(course_id: str, kind: str, post_id: str, confirm_code: str = "") -> dict[str, Any]:
+        """Delete a post this connector created, in two steps. First call it WITHOUT confirm_code: it deletes
+        nothing, shows the post and gives a code. Show that to the teacher; only after they say yes to
+        deleting this post, call it again with the code."""
+        return guard(lambda: room().delete_post(course_id, kind, post_id, confirm_code))
 
     @mcp.tool()
     def set_grade(course_id: str, course_work_id: str, submission_id: str, grade: float) -> dict[str, Any]:

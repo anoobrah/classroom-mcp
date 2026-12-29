@@ -1,7 +1,7 @@
 [project]
 name = "classroom-mcp"
-version = "0.1.0"
-description = "Read-only Google Classroom connector for Claude (deadlines, missing work, submissions)"
+version = "0.2.0"
+description = "Google Classroom connector for Claude (read, post, edit, grade and return)"
 requires-python = ">=3.11"
 dependencies = [
   "mcp>=2.3.0",

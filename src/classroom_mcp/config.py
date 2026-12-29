@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 # Classroom access, plus the signed-in email (to check who is allowed in).
 # classroom.coursework.students lets the teacher's app read AND write assignments, grades and
-# returned work. Reading courses and rosters stays read-only.
+# returned work. The last three let it manage announcements, class materials and topics.
+# Reading courses and rosters stays read-only.
 GOOGLE_SCOPES = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -14,6 +15,9 @@ GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/classroom.rosters.readonly",
     "https://www.googleapis.com/auth/classroom.profile.emails",
     "https://www.googleapis.com/auth/classroom.coursework.students",
+    "https://www.googleapis.com/auth/classroom.announcements",
+    "https://www.googleapis.com/auth/classroom.courseworkmaterials",
+    "https://www.googleapis.com/auth/classroom.topics",
 ]
 MCP_SCOPE = "classroom"
 
