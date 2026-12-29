@@ -142,12 +142,16 @@ def register_tools(mcp: MCPServer, settings: Settings, service_factory=None) -> 
     @mcp.tool()
     def create_assignment(course_id: str, title: str, description: str = "", max_points: float | None = None,
                           due: str | None = None, drive_file_ids: list[str] | None = None,
-                          links: list[str] | None = None, publish: bool = False) -> dict[str, Any]:
+                          links: list[str] | None = None, publish: bool = False,
+                          students: list[str] | None = None) -> dict[str, Any]:
         """Post an assignment in a course. `due` is "YYYY-MM-DD HH:MM" in the teacher's time zone.
         `drive_file_ids` are attached to students as view-only. Saved as a DRAFT unless publish=true.
+        `students` is an optional list of student emails (or full names) to give the assignment to
+        ONLY those students; leave it out for the whole class. If a name is unknown or matches two
+        students, nothing is posted. The result's assigned_to shows who got it.
         Only assignments created here can be graded and returned by this connector later, so set max_points."""
         return guard(lambda: room().create_coursework(course_id, title, description, max_points, due,
-                                                       drive_file_ids, links, publish))
+                                                       drive_file_ids, links, publish, students))
 
     @mcp.tool()
     def set_grade(course_id: str, course_work_id: str, submission_id: str, grade: float) -> dict[str, Any]:
