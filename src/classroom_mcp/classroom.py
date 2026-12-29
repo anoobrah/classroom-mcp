@@ -205,9 +205,12 @@ class Classroom:
     # ---- writes
     def create_coursework(self, course_id: str, title: str, description: str = "", max_points: float | None = None,
                           due: str | None = None, drive_file_ids: list[str] | None = None,
-                          links: list[str] | None = None, publish: bool = False) -> dict[str, Any]:
+                          links: list[str] | None = None, publish: bool = False,
+                          students: list[str] | None = None) -> dict[str, Any]:
         """Post an assignment. `due` is 'YYYY-MM-DD HH:MM' in the teacher's own time zone.
-        Posted as a DRAFT unless publish=True, so nothing reaches students by accident."""
+        Posted as a DRAFT unless publish=True, so nothing reaches students by accident.
+        `students` (emails or full names) limits the assignment to those students only; leave it
+        empty to give it to the whole class."""
         if not title.strip():
             raise ClassroomError("The assignment needs a title.")
         if max_points is not None and max_points <= 0:
@@ -216,6 +219,11 @@ class Classroom:
             "title": title.strip(), "description": description, "workType": "ASSIGNMENT",
             "state": "PUBLISHED" if publish else "DRAFT",
         }
+        picked: list[dict[str, str]] = []
+        if students:
+            picked = self._resolve_students(course_id, students)
+            body["assigneeMode"] = "INDIVIDUAL_STUDENTS"
+            body["individualStudentsOptions"] = {"studentIds": [p["user_id"] for p in picked]}
         if max_points is not None:
             body["maxPoints"] = max_points
         if due:
@@ -231,8 +239,36 @@ class Classroom:
         if materials:
             body["materials"] = materials
         cw = _call(self.svc.courses().courseWork().create(courseId=course_id, body=body), "post the assignment")
-        return {"course_work_id": cw.get("id"), "title": cw.get("title"), "state": cw.get("state"),
-                "max_points": cw.get("maxPoints"), "link": cw.get("alternateLink")}
+        out = {"course_work_id": cw.get("id"), "title": cw.get("title"), "state": cw.get("state"),
+               "max_points": cw.get("maxPoints"), "link": cw.get("alternateLink"),
+               "assigned_to": "whole class"}
+        if picked:
+            out["assigned_to"] = [{"name": p["name"], "email": p["email"]} for p in picked]
+        return out
+
+    def _resolve_students(self, course_id: str, wanted: list[str]) -> list[dict[str, str]]:
+        """Match each requested email or name to exactly one student in the course.
+        Refuses (so nothing is posted) if any entry is missing or matches more than one student."""
+        roster = self.roster(course_id)
+        picked: dict[str, dict[str, str]] = {}
+        for raw in wanted:
+            key = raw.strip().lower()
+            if not key:
+                continue
+            exact = [(uid, s) for uid, s in roster.items()
+                     if s["email"].lower() == key or s["name"].lower() == key]
+            hits = exact or [(uid, s) for uid, s in roster.items() if key in s["name"].lower()]
+            if not hits:
+                raise ClassroomError(f"No student in this course matches '{raw}'. Nothing was posted.")
+            if len(hits) > 1:
+                names = ", ".join(f"{s['name']} <{s['email']}>" for _, s in hits)
+                raise ClassroomError(f"'{raw}' matches more than one student ({names}). "
+                                     "Use the email address. Nothing was posted.")
+            uid, s = hits[0]
+            picked[uid] = {"user_id": uid, "name": s["name"], "email": s["email"]}
+        if not picked:
+            raise ClassroomError("The students list was empty. Nothing was posted.")
+        return list(picked.values())
 
     def set_grade(self, course_id: str, coursework_id: str, submission_id: str, grade: float,
                   live: bool) -> dict[str, Any]:
